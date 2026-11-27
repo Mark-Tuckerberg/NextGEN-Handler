@@ -7,7 +7,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 
 struct CaptureInner {
     child: Option<Child>,
@@ -95,6 +95,46 @@ fn local_handler_launcher() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Frozen handler bundled as a Tauri external binary (no Python on the target).
+fn bundled_handler(app: &AppHandle) -> Option<PathBuf> {
+    let name = if is_windows() {
+        "nextgen-handler-x86_64-pc-windows-msvc.exe"
+    } else {
+        "nextgen-handler-x86_64-unknown-linux-gnu"
+    };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(root) = app.path().resource_dir() {
+        candidates.push(root.join("binaries").join(name));
+        candidates.push(root.join(name));
+        if let Ok(entries) = fs::read_dir(root.join("binaries")) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_file()
+                    && p.file_name()
+                        .map(|n| n.to_string_lossy().starts_with("nextgen-handler"))
+                        .unwrap_or(false)
+                {
+                    candidates.push(p);
+                }
+            }
+        }
+    }
+    if let Ok(root) = app.path().resource_dir() {
+        candidates.push(root.join("nextgen-handler"));
+        candidates.push(root.join("../bin/nextgen-handler"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(name));
+            // Tauri places external binaries next to the main executable in AppImages.
+            candidates.push(dir.join(if is_windows() { "nextgen-handler.exe" } else { "nextgen-handler" }));
+            candidates.push(dir.join("binaries").join(name));
+            candidates.push(dir.join("../bin/nextgen-handler"));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 fn user_apps_dir() -> PathBuf {
@@ -264,7 +304,12 @@ fn find_python_program() -> Option<String> {
     }
 }
 
-fn handler_command_for(arg: &str) -> Result<(String, Vec<String>), String> {
+fn handler_command_for(arg: &str, app: &AppHandle) -> Result<(String, Vec<String>), String> {
+    // Bundled frozen handler wins — no Python needed on the target machine.
+    if let Some(bundled) = bundled_handler(app) {
+        return Ok((bundled.to_string_lossy().to_string(), vec![arg.to_string()]));
+    }
+    // Dev fallback: source script + system Python.
     if is_windows() {
         if let Some(launcher) = local_handler_launcher() {
             return Ok(("cmd".to_string(), vec!["/C".to_string(), launcher.to_string_lossy().to_string(), arg.to_string()]));
@@ -590,21 +635,27 @@ fn windows_scheme_command() -> String {
 }
 
 #[cfg(windows)]
-fn perform_install_windows() -> Result<String, String> {
+fn perform_install_windows(app: &AppHandle) -> Result<String, String> {
     let bin_dir = local_handler_dir();
     fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
     let mut msgs: Vec<String> = Vec::new();
 
-    let src = find_source_handler().ok_or_else(|| "nextgen-handler.py source not found".to_string())?;
-    let dst = bin_dir.join("nextgen-handler.py");
-    fs::copy(&src, &dst).map_err(|e| format!("copy handler: {e}"))?;
-    msgs.push(format!("Installed handler: {}", dst.display()));
-
     let launcher = bin_dir.join("nextgen-handler.cmd");
-    let launcher_content = format!(
+    let launcher_content = if let Some(src) = bundled_handler(app) {
+        let dst = bin_dir.join("nextgen-handler.exe");
+        fs::copy(&src, &dst).map_err(|e| format!("copy bundled handler: {e}"))?;
+        msgs.push(format!("Installed bundled handler (no Python needed): {}", dst.display()));
+        format!("@echo off\r\n\"{}\" %*\r\n", dst.display())
+    } else {
+        let src = find_source_handler().ok_or_else(|| "Handler source not found".to_string())?;
+        let dst = bin_dir.join("nextgen-handler.py");
+        fs::copy(&src, &dst).map_err(|e| format!("copy handler: {e}"))?;
+        msgs.push(format!("Installed handler: {}", dst.display()));
+        format!(
         "@echo off\r\nsetlocal\r\nset \"HANDLER={}\"\r\nwhere py >nul 2>nul\r\nif %ERRORLEVEL%==0 (\r\n  py -3 \"%HANDLER%\" %*\r\n  exit /b %ERRORLEVEL%\r\n)\r\nwhere python >nul 2>nul\r\nif %ERRORLEVEL%==0 (\r\n  python \"%HANDLER%\" %*\r\n  exit /b %ERRORLEVEL%\r\n)\r\nwhere python3 >nul 2>nul\r\nif %ERRORLEVEL%==0 (\r\n  python3 \"%HANDLER%\" %*\r\n  exit /b %ERRORLEVEL%\r\n)\r\necho NextGEN Handler requires Python 3. Install Python and try again. 1>&2\r\nexit /b 9009\r\n",
         dst.display()
-    );
+        );
+    };
     fs::write(&launcher, launcher_content).map_err(|e| format!("write launcher: {e}"))?;
     msgs.push(format!("Wrote launcher: {}", launcher.display()));
 
@@ -637,26 +688,36 @@ fn perform_install_windows() -> Result<String, String> {
 }
 
 #[cfg(not(windows))]
-fn perform_install_unix() -> Result<String, String> {
+fn perform_install_unix(app: &AppHandle) -> Result<String, String> {
     let bin_dir = home_dir().join(".local/bin");
     let app_dir = user_apps_dir();
     fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
     fs::create_dir_all(&app_dir).map_err(|e| e.to_string())?;
 
     let mut msgs: Vec<String> = Vec::new();
-    if let Some(src) = find_source_handler() {
-        let dst = bin_dir.join("nextgen-handler");
+    let dst = bin_dir.join("nextgen-handler");
+    if let Some(src) = bundled_handler(app) {
+        if src != dst {
+            fs::copy(&src, &dst).map_err(|e| format!("copy bundled handler: {e}"))?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o755));
+        }
+        msgs.push(format!("Installed bundled handler (no Python needed): {}", dst.display()));
+    } else if let Some(src) = find_source_handler() {
         fs::copy(&src, &dst).map_err(|e| format!("copy handler: {e}"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o755));
         }
-        msgs.push(format!("Installed handler: {}", dst.display()));
-    } else if local_handler_script().is_file() {
-        msgs.push(format!("Handler already present: {}", local_handler_script().display()));
+        msgs.push(format!("Installed handler from source: {}", dst.display()));
+    } else if dst.is_file() {
+        msgs.push(format!("Handler already present: {}", dst.display()));
     } else {
-        msgs.push("Warning: nextgen-handler.py source not found; could not install binary (desktop registration still applied).".to_string());
+        msgs.push("Warning: bundled handler not found; desktop registration was still applied.".to_string());
     }
 
     let exec_path = if local_handler_script().is_file() {
@@ -678,8 +739,9 @@ fn perform_install_unix() -> Result<String, String> {
     msgs.push(if ok1 {
         "Registered x-scheme-handler/nextgen (xdg-mime)".to_string()
     } else {
-        format!("xdg-mime: {out1}")
+        format!("xdg-mime: {out1} — wrote mimeapps.list fallback")
     });
+    ensure_mime_association()?;
     let _ = run_cmd("update-desktop-database", &[user_apps_dir().to_string_lossy().as_ref()]);
 
     ensure_config_templates()?;
@@ -687,19 +749,66 @@ fn perform_install_unix() -> Result<String, String> {
     Ok(msgs.join("\n"))
 }
 
-fn perform_install() -> Result<String, String> {
+fn perform_install(app: &AppHandle) -> Result<String, String> {
     #[cfg(windows)]
     {
-        return perform_install_windows();
+        return perform_install_windows(app);
     }
     #[cfg(not(windows))]
     {
-        return perform_install_unix();
+        return perform_install_unix(app);
     }
 }
 
+/// Dependency-free fallback when xdg-mime is not installed.
+fn ensure_mime_association() -> Result<(), String> {
+    let dir = home_dir().join(".config");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join("mimeapps.list");
+    let text = fs::read_to_string(&path).unwrap_or_default();
+    if text.contains("x-scheme-handler/nextgen=") {
+        return Ok(());
+    }
+    let mut lines: Vec<String> = text.lines().map(|s| s.to_string()).collect();
+    let section = lines.iter().position(|l| l.trim() == "[Default Applications]");
+    match section {
+        Some(i) => lines.insert(i + 1, "x-scheme-handler/nextgen=nextgen-handler.desktop".to_string()),
+        None => {
+            lines.push("[Default Applications]".to_string());
+            lines.push("x-scheme-handler/nextgen=nextgen-handler.desktop".to_string());
+        }
+    }
+    fs::write(&path, lines.join("\n") + "\n").map_err(|e| e.to_string())
+}
+
+#[cfg(not(windows))]
+fn input_devices_readable() -> bool {
+    if let Ok(entries) = fs::read_dir("/dev/input") {
+        return entries.flatten().any(|e| {
+            let p = e.path();
+            p.to_string_lossy().starts_with("/dev/input/event") && fs::File::open(&p).is_ok()
+        });
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn uinput_writable() -> bool {
+    std::fs::OpenOptions::new().write(true).open("/dev/uinput").is_ok()
+}
+
+#[cfg(windows)]
+fn input_devices_readable() -> bool {
+    true
+}
+
+#[cfg(windows)]
+fn uinput_writable() -> bool {
+    true
+}
+
 #[tauri::command]
-fn get_status(state: State<'_, Arc<AppState>>) -> Value {
+fn get_status(state: State<'_, Arc<AppState>>, app: AppHandle) -> Value {
     let cap_running = state
         .capture
         .lock()
@@ -751,18 +860,21 @@ fn get_status(state: State<'_, Arc<AppState>>) -> Value {
         "captureRunning": cap_running,
         "installScript": find_install_script().map(|p| p.display().to_string()),
         "sourceHandler": find_source_handler().map(|p| p.display().to_string()),
+        "bundledHandler": bundled_handler(&app).map(|p| p.display().to_string()),
+        "inputDevicesReadable": input_devices_readable(),
+        "uinputWritable": uinput_writable(),
         "platform": if is_windows() { "windows" } else { "linux" },
     })
 }
 
 #[tauri::command]
-fn run_install() -> Result<String, String> {
-    perform_install()
+fn run_install(app: AppHandle) -> Result<String, String> {
+    perform_install(&app)
 }
 
 #[tauri::command]
-fn register_scheme() -> Result<String, String> {
-    perform_install()
+fn register_scheme(app: AppHandle) -> Result<String, String> {
+    perform_install(&app)
 }
 
 #[tauri::command]
@@ -858,11 +970,11 @@ fn stop_listener() -> Result<Vec<u32>, String> {
 }
 
 #[tauri::command]
-fn start_listener() -> Result<String, String> {
+fn start_listener(app: AppHandle) -> Result<String, String> {
     if !listen_pids().is_empty() {
         return Ok("Listener already running".to_string());
     }
-    let (prog, args) = handler_command_for("--listen")?;
+    let (prog, args) = handler_command_for("--listen", &app)?;
     let mut cmd = Command::new(&prog);
     cmd.args(&args)
         .stdin(Stdio::null())
@@ -879,7 +991,7 @@ fn start_listener() -> Result<String, String> {
 }
 
 #[tauri::command]
-fn start_capture(state: State<'_, Arc<AppState>>) -> Result<String, String> {
+fn start_capture(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<String, String> {
     let mut cap = state
         .capture
         .lock()
@@ -887,7 +999,7 @@ fn start_capture(state: State<'_, Arc<AppState>>) -> Result<String, String> {
     if cap.child.is_some() {
         return Err("Capture already running".to_string());
     }
-    let (prog, args) = handler_command_for("--capture")?;
+    let (prog, args) = handler_command_for("--capture", &app)?;
     let mut cmd = Command::new(&prog);
     cmd.args(&args)
         .stdin(Stdio::null())

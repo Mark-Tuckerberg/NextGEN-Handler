@@ -23,6 +23,9 @@ type Status = {
   captureRunning: boolean;
   installScript?: string | null;
   sourceHandler?: string | null;
+  bundledHandler?: string | null;
+  inputDevicesReadable?: boolean;
+  uinputWritable?: boolean;
   platform?: string;
 };
 
@@ -373,6 +376,11 @@ export default function App() {
               <div className="k">Config dir</div><div className="v">{status.configDir} {status.configDirExists ? "✓" : "(missing)"}</div>
               <div className="k">Config files</div><div className="v">apps.json {status.appsJsonExists ? "✓" : "✗"} · keys.json {status.keysJsonExists ? "✓" : "✗"} · settings.json {status.settingsJsonExists ? "✓" : "✗"}</div>
               <div className="k">Source handler</div><div className="v">{status.sourceHandler || "—"}</div>
+              <div className="k">Bundled handler</div><div className="v">{status.bundledHandler || "(none — dev build)"}</div>
+              {!isWindows && <>
+                <div className="k">Hotkey access</div><div className="v">{status.inputDevicesReadable ? "input devices readable ✓" : "NOT readable — run: sudo usermod -aG input $USER, then re-login"}</div>
+                <div className="k">Remap access</div><div className="v">{status.uinputWritable ? "/dev/uinput writable ✓" : "/dev/uinput not writable (remaps disabled)"}</div>
+              </>}
             </div>
           )}
         </section>
