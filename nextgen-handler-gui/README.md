@@ -96,6 +96,19 @@ npm run tauri build    # release binary + bundles
 
 > Cross-compiling from Linux is non-trivial (mingw-w64/targets/tooling, bundling differences) and not set up in the original dev environment; native Windows or Windows CI/VM is the reliable path.
 
+### Bundling the handler exe (Windows)
+
+The GUI bundles the handler as a Tauri external binary (`externalBin: ["binaries/nextgen-handler"]`). To produce the Windows handler and place it where Tauri expects it:
+
+```powershell
+# from NextGEN-Handler/ (needs Python 3; installs PyInstaller per-user if missing)
+.\build-windows-exe.ps1
+# -> dist\nextgen-handler.exe
+# -> nextgen-handler-gui\src-tauri\binaries\nextgen-handler-x86_64-pc-windows-msvc.exe
+```
+
+Then `npm run tauri build` in this folder bundles the GUI + frozen handler (no Python needed on the target). The same `nextgen-handler.spec` builds the Linux binary (`pyinstaller nextgen-handler.spec`).
+
 ## Windows port checklist (what must be adapted)
 
 The UI compiles cross-platform in principle, but **core integrations are Linux-specific**. To make it functional on Windows, implement per-platform behavior (e.g. `#[cfg(target_os = "linux")]` / `#[cfg(windows)]` in Rust, or abstracted helpers):

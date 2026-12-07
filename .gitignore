@@ -5,13 +5,17 @@ __pycache__/
 
 # Node / frontend
 node_modules/
-dist/
 dist-ssr/
 *.local
 
 # Tauri / Rust
 **/target/
 **/gen/schemas/
+
+# PyInstaller
+build/
+dist/
+*.spec.bak
 
 # Logs
 logs/

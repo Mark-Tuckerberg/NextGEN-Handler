@@ -1,7 +1,13 @@
 # Registers the nextgen:// URL scheme handler for the current user (Windows).
 # No admin rights required: per-user HKCU registry registration + config templates.
+#
+# If a standalone nextgen-handler.exe is available (.\nextgen-handler.exe or
+# .\dist\nextgen-handler.exe), it is installed and used directly -- no Python
+# needed at runtime. Otherwise the Python handler (nextgen-handler.py) is
+# installed with a .cmd launcher that finds Python 3.
 param(
-    [switch]$Quiet
+    [switch]$Quiet,
+    [switch]$BuildExe
 )
 
 $ErrorActionPreference = 'Stop'
@@ -19,12 +25,35 @@ $ConfigDir = Join-Path $env:APPDATA 'nextgen'
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
 
+$InstalledExe = Join-Path $InstallDir 'nextgen-handler.exe'
 $InstalledHandler = Join-Path $InstallDir 'nextgen-handler.py'
-Copy-Item -Force $SourceHandler $InstalledHandler
-
-# Launcher .cmd so registry command is simple and doesn't depend on PATH quirks.
 $LauncherCmd = Join-Path $InstallDir 'nextgen-handler.cmd'
-$launcherContent = @"
+
+# Prefer a prebuilt standalone exe (no Python needed on the target).
+$ExeCandidates = @(
+    (Join-Path $ScriptDir 'nextgen-handler.exe'),
+    (Join-Path $ScriptDir 'dist\nextgen-handler.exe')
+)
+$SourceExe = $ExeCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+if (-not $SourceExe -and $BuildExe) {
+    $buildScript = Join-Path $ScriptDir 'build-windows-exe.ps1'
+    if (-not (Test-Path $buildScript)) { throw "Build script not found: $buildScript" }
+    Write-Info "Building standalone handler exe..."
+    & $buildScript
+    $SourceExe = $ExeCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+}
+
+if ($SourceExe) {
+    Copy-Item -Force $SourceExe $InstalledExe
+    # Convenience launcher for shells/commands that expect a command name.
+    Set-Content -Path $LauncherCmd -Value "@echo off`r`n`"$InstalledExe`" %*`r`n" -Encoding ASCII
+    $RunTarget = $InstalledExe
+    $IconTarget = $InstalledExe
+    Write-Info "Installed standalone handler (no Python needed): $InstalledExe"
+} else {
+    Copy-Item -Force $SourceHandler $InstalledHandler
+    $launcherContent = @"
 @echo off
 setlocal
 set "HANDLER=$InstalledHandler"
@@ -46,7 +75,12 @@ if %ERRORLEVEL%==0 (
 echo NextGEN Handler requires Python 3. Install Python and try again. 1>&2
 exit /b 9009
 "@
-Set-Content -Path $LauncherCmd -Value $launcherContent -Encoding ASCII
+    Set-Content -Path $LauncherCmd -Value $launcherContent -Encoding ASCII
+    $RunTarget = $LauncherCmd
+    $IconTarget = $LauncherCmd
+    Write-Info "Installed Python handler: $InstalledHandler (Python 3 required)"
+    Write-Info "Tip: run .\build-windows-exe.ps1 first for a standalone exe with no Python dependency."
+}
 
 # Register nextgen:// scheme (per-user, no admin)
 $baseKey = 'HKCU:\Software\Classes\nextgen'
@@ -56,13 +90,13 @@ New-ItemProperty -Path $baseKey -Name 'URL Protocol' -Value '' -PropertyType Str
 try {
     $iconKey = Join-Path $baseKey 'DefaultIcon'
     New-Item -Path $iconKey -Force | Out-Null
-    Set-ItemProperty -Path $iconKey -Name '(default)' -Value "`"$LauncherCmd`",0"
+    Set-ItemProperty -Path $iconKey -Name '(default)' -Value "`"$IconTarget`",0"
 } catch { }
 
 $cmdKey = Join-Path $baseKey 'shell\open\command'
 New-Item -Path $cmdKey -Force | Out-Null
 # %1 is the full nextgen:// URL passed by Windows
-Set-ItemProperty -Path $cmdKey -Name '(default)' -Value "`"$LauncherCmd`" `"%1`""
+Set-ItemProperty -Path $cmdKey -Name '(default)' -Value "`"$RunTarget`" `"%1`""
 
 # First-run config templates (never overwrite existing settings)
 $settingsPath = Join-Path $ConfigDir 'settings.json'
@@ -102,11 +136,10 @@ if (-not (Test-Path $keysPath)) {
 }
 
 Write-Info "Installed:"
-Write-Info "  handler : $InstalledHandler"
-Write-Info "  launcher: $LauncherCmd"
+Write-Info "  handler : $RunTarget"
 Write-Info "  scheme  : HKCU\Software\Classes\nextgen (x-scheme-handler/nextgen equivalent)"
-Write-Info "  config  : $ConfigDir\\{settings,apps,keys}.json"
+Write-Info "  config  : $ConfigDir\{settings,apps,keys}.json"
 Write-Info ""
 Write-Info "Self-test:"
-Write-Info "  set NEXTGEN_DRY_RUN=1 && `"$LauncherCmd`" `"nextgen://play?url=https%3A%2F%2Fexample.com%2Fstream.m3u8&title=Test`""
-Write-Info "  `"$LauncherCmd`" --capture   (prints key names, Ctrl+C to stop)"
+Write-Info "  `$env:NEXTGEN_DRY_RUN='1'; & `"$RunTarget`" `"nextgen://play?url=https%3A%2F%2Fexample.com%2Fstream.m3u8&title=Test`""
+Write-Info "  & `"$RunTarget`" --capture   (prints key names, Ctrl+C to stop)"

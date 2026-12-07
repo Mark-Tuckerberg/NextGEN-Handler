@@ -38,6 +38,22 @@ What it does:
 
 After install, clicking a `nextgen://` link in a browser/app should invoke the handler (the browser may prompt once to allow the protocol).
 
+#### Standalone handler exe (no Python on the target)
+
+To remove the Python dependency, build a one-file `nextgen-handler.exe` with PyInstaller:
+
+```powershell
+# Requires Python 3 on the build machine (PyInstaller is installed per-user if missing)
+.\build-windows-exe.ps1
+# optional: -Clean, -NoGuiCopy
+```
+
+- Output: `dist\nextgen-handler.exe`
+- Also copied to `nextgen-handler-gui\src-tauri\binaries\nextgen-handler-x86_64-pc-windows-msvc.exe` so the GUI bundles it as a Tauri external binary.
+- Then run `.\install.ps1` (or `.\install.ps1 -BuildExe` to build+install in one step). The installer uses the exe when present and registers it directly for the `nextgen://` scheme; otherwise it falls back to the Python launcher.
+
+The same `nextgen-handler.spec` also works on Linux (`pyinstaller nextgen-handler.spec` → `dist/nextgen-handler`).
+
 ### Linux (per-user, no admin)
 
 ```bash

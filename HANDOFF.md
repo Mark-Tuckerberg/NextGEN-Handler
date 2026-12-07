@@ -1,6 +1,23 @@
 # NextGEN Handler – Handoff / Status (Windows port + repo setup)
 
-_Last updated: 2026-11-19 (from Windows workspace session)_
+_Last updated: 2026-12-06 (Windows workspace session)_
+
+> **New since the 2026-11-19 handoff (2026-12-06):** standalone Windows handler exe support.
+> - `nextgen-handler.spec` (PyInstaller one-file spec) + `build-windows-exe.ps1`
+> - `install.ps1` now prefers a prebuilt `nextgen-handler.exe` (direct registry registration, no Python at runtime); falls back to the Python launcher. `-BuildExe` builds first.
+> - GUI (`lib.rs`) prefers `nextgen-handler.exe` (installed or bundled) and copies `dist/nextgen-handler.exe` into `src-tauri/binaries/nextgen-handler-x86_64-pc-windows-msvc.exe` for Tauri externalBin bundling.
+> - The GUI in this workspace already contains bundled-frozen-handler support (`bundled_handler`, `externalBin` in `tauri.conf.json`) from a later Linux session; a frozen Linux handler binary exists at `nextgen-handler-gui/src-tauri/binaries/nextgen-handler-x86_64-unknown-linux-gnu`.
+> - **Built + smoke-tested:** `dist\nextgen-handler.exe` (7.4 MB, PyInstaller 6.22.3, Python 3.12.10) → dry-run play prints the player command, non-http URLs are rejected, no-arg exits 0. Copied to `nextgen-handler-gui\src-tauri\binaries\nextgen-handler-x86_64-pc-windows-msvc.exe`. `cargo check` on the GUI passes with no warnings (run with `TAURI_CONFIG='{"bundle":{"externalBin":[]}}'` before the exe existed; it now exists so a normal check/build should work too).
+> - **Installed on this machine:** `install.ps1` registered `nextgen://` (`HKCU\Software\Classes\nextgen\shell\open\command` → `"%LOCALAPPDATA%\NextGEN Handler\bin\nextgen-handler.exe" "%1"`) and created `%APPDATA%\nextgen\{settings,apps,keys}.json`. Installed exe verified with a dry-run play.
+> - **GUI Windows build done (2026-12-06):** Node.js 26.12.1 + VS Build Tools 2022 (C++ workload) were already/now installed; `npm run tauri build` succeeded:
+>   - `nextgen-handler-gui/src-tauri/target/release/nextgen-handler-gui.exe`
+>   - `.../target/release/bundle/msi/nextgen-handler-gui_0.1.0_x64_en-US.msi` (9.03 MiB)
+>   - `.../target/release/bundle/nsis/nextgen-handler-gui_0.1.0_x64-setup.exe` (8.33 MiB)
+>   - Gotcha: the machine's PATH contains a stray quote (`C:\WINDOWS\System32\OpenSSH"`), which makes `cmd` unable to resolve `cargo`/`node` from npm scripts. Sanitize PATH before building: `$env:PATH = (($env:PATH -split ';') | % { $_.Trim('"') } | ? { $_ }) -join ';'`.
+>   - UWP/Store apps (Xbox etc.) now appear in the app picker (from `Get-StartApps`, launched as `explorer.exe shell:AppsFolder\<AUMID>`).
+>   - "Import from app/shortcut path" now supports `.lnk`: normal shortcuts resolve TargetPath+Arguments; UWP shortcuts (no target) match the Start Menu AUMID by name.
+>   - App icons regenerated from `NextGEN-DS/app/src/main/ic_launcher-playstore.png` with `npm run tauri -- icon <png>`.
+> - Not yet done: a real browser click on a `nextgen://` link and interactive tests of `--listen`/`--capture` with real key presses.
 
 ## Current status
 
@@ -68,13 +85,14 @@ _Last updated: 2026-11-19 (from Windows workspace session)_
    - **Linux:** sanity-check no regressions in handler/listener/capture and GUI behavior
 
 4. **Possible follow-ups (if needed)**
-   - Package Python handler as standalone Windows `.exe` (e.g. PyInstaller/Nuitka) to remove Python dependency
+   - ~~Package Python handler as standalone Windows `.exe`~~ → done in source (`nextgen-handler.spec`, `build-windows-exe.ps1`, installer + GUI support); still needs an actual Windows build/test with Python+PyInstaller
    - Improve Windows key naming/remap/focus behavior parity where feasible
    - Refine GUI Windows app discovery (currently Start Menu shortcut scan via PowerShell, best-effort)
    - Add release automation (tag-based builds for Linux/Windows artifacts)
 
 ## Known limitations / notes
-- Python runtime was not executable in this Windows environment during the session, so handler changes were implemented but **not runtime-tested here**.
+- Python 3.12.10 is now installed on this Windows machine; the handler exe was built and smoke-tested (URL handling/dry-run). Interactive `--listen`/`--capture` (keyboard hook) still needs a manual test.
+- `cargo` is available on this Windows machine (1.100.1) and `cargo check` passes; `node`/`npm` are not installed, so the frontend build and `npm run tauri build` cannot be run here.
 - Windows hotkey support is hook-based (global bindings/capture); device-level remapping like Linux evdev/uinput is not implemented.
 - `nextgen://` focus/navigation behavior is platform/browse/PWA-setup dependent (best-effort implementations).
 - Cross-compiling the Tauri Windows GUI from Linux is possible in some setups but not the reliable path; native Windows or Windows CI is recommended for `.exe`/installer artifacts.

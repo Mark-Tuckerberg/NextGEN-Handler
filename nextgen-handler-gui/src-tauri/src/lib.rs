@@ -97,6 +97,17 @@ fn local_handler_launcher() -> Option<PathBuf> {
     None
 }
 
+/// Standalone (frozen, no Python) handler installed for Windows.
+fn local_handler_exe() -> Option<PathBuf> {
+    if is_windows() {
+        let p = local_handler_dir().join("nextgen-handler.exe");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
 /// Frozen handler bundled as a Tauri external binary (no Python on the target).
 fn bundled_handler(app: &AppHandle) -> Option<PathBuf> {
     let name = if is_windows() {
@@ -137,17 +148,15 @@ fn bundled_handler(app: &AppHandle) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+#[cfg(not(windows))]
 fn user_apps_dir() -> PathBuf {
-    if is_windows() {
-        // Not used on Windows; return config-adjacent placeholder
-        return local_handler_dir();
-    }
     std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home_dir().join(".local/share"))
         .join("applications")
 }
 
+#[cfg(not(windows))]
 fn handler_desktop_path() -> PathBuf {
     user_apps_dir().join("nextgen-handler.desktop")
 }
@@ -195,6 +204,25 @@ fn find_install_script() -> Option<PathBuf> {
                 candidates.push(dir.join("install.sh"));
                 candidates.push(dir.join("../install.sh"));
                 candidates.push(dir.join("../../install.sh"));
+            }
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Prebuilt standalone handler exe in the workspace (dist/nextgen-handler.exe).
+fn find_source_handler_exe() -> Option<PathBuf> {
+    let mut candidates = vec![
+        workspace_source_dir().join("nextgen-handler.exe"),
+        workspace_source_dir().join("dist").join("nextgen-handler.exe"),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("nextgen-handler.exe"));
+            if is_windows() {
+                candidates.push(dir.join("..\\nextgen-handler.exe"));
+            } else {
+                candidates.push(dir.join("../nextgen-handler.exe"));
             }
         }
     }
@@ -311,6 +339,9 @@ fn handler_command_for(arg: &str, app: &AppHandle) -> Result<(String, Vec<String
     }
     // Dev fallback: source script + system Python.
     if is_windows() {
+        if let Some(exe) = local_handler_exe() {
+            return Ok((exe.to_string_lossy().to_string(), vec![arg.to_string()]));
+        }
         if let Some(launcher) = local_handler_launcher() {
             return Ok(("cmd".to_string(), vec!["/C".to_string(), launcher.to_string_lossy().to_string(), arg.to_string()]));
         }
@@ -554,6 +585,9 @@ fn write_autostart_unix(enabled: bool) -> Result<(), String> {
 
 #[cfg(windows)]
 fn windows_autostart_command() -> Result<String, String> {
+    if let Some(exe) = local_handler_exe() {
+        return Ok(format!("\"{}\" --listen", exe.to_string_lossy()));
+    }
     if let Some(launcher) = local_handler_launcher() {
         return Ok(format!("\"{}\" --listen", launcher.to_string_lossy()));
     }
@@ -641,7 +675,7 @@ fn perform_install_windows(app: &AppHandle) -> Result<String, String> {
     let mut msgs: Vec<String> = Vec::new();
 
     let launcher = bin_dir.join("nextgen-handler.cmd");
-    let launcher_content = if let Some(src) = bundled_handler(app) {
+    let launcher_content = if let Some(src) = bundled_handler(app).or_else(find_source_handler_exe) {
         let dst = bin_dir.join("nextgen-handler.exe");
         fs::copy(&src, &dst).map_err(|e| format!("copy bundled handler: {e}"))?;
         msgs.push(format!("Installed bundled handler (no Python needed): {}", dst.display()));
@@ -654,7 +688,7 @@ fn perform_install_windows(app: &AppHandle) -> Result<String, String> {
         format!(
         "@echo off\r\nsetlocal\r\nset \"HANDLER={}\"\r\nwhere py >nul 2>nul\r\nif %ERRORLEVEL%==0 (\r\n  py -3 \"%HANDLER%\" %*\r\n  exit /b %ERRORLEVEL%\r\n)\r\nwhere python >nul 2>nul\r\nif %ERRORLEVEL%==0 (\r\n  python \"%HANDLER%\" %*\r\n  exit /b %ERRORLEVEL%\r\n)\r\nwhere python3 >nul 2>nul\r\nif %ERRORLEVEL%==0 (\r\n  python3 \"%HANDLER%\" %*\r\n  exit /b %ERRORLEVEL%\r\n)\r\necho NextGEN Handler requires Python 3. Install Python and try again. 1>&2\r\nexit /b 9009\r\n",
         dst.display()
-        );
+        )
     };
     fs::write(&launcher, launcher_content).map_err(|e| format!("write launcher: {e}"))?;
     msgs.push(format!("Wrote launcher: {}", launcher.display()));
@@ -761,6 +795,7 @@ fn perform_install(app: &AppHandle) -> Result<String, String> {
 }
 
 /// Dependency-free fallback when xdg-mime is not installed.
+#[cfg(not(windows))]
 fn ensure_mime_association() -> Result<(), String> {
     let dir = home_dir().join(".config");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -821,7 +856,9 @@ fn get_status(state: State<'_, Arc<AppState>>, app: AppHandle) -> Value {
         .as_ref()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
-    let handler_binary_exists = local_handler_script().is_file() || local_handler_launcher().is_some();
+    let handler_binary_exists = local_handler_exe().is_some()
+        || local_handler_script().is_file()
+        || local_handler_launcher().is_some();
     let configs_ok = apps_path().exists() && keys_path().exists() && settings_path().exists();
 
     #[cfg(windows)]
@@ -847,7 +884,10 @@ fn get_status(state: State<'_, Arc<AppState>>, app: AppHandle) -> Value {
         "schemeHandler": scheme_handler,
         "handlerDesktopExists": handler_desktop_exists,
         "handlerBinaryExists": handler_binary_exists,
-        "handlerBinaryPath": if handler_script_str.is_empty() { local_handler_script().display().to_string() } else { handler_script_str },
+        "handlerBinaryPath": match local_handler_exe() {
+            Some(exe) => exe.display().to_string(),
+            None => if handler_script_str.is_empty() { local_handler_script().display().to_string() } else { handler_script_str },
+        },
         "configDir": config_dir().display().to_string(),
         "configDirExists": config_dir().exists(),
         "appsJsonExists": apps_path().exists(),
@@ -1200,12 +1240,108 @@ fn parse_desktop_file(path: &Path) -> Result<Value, String> {
     }))
 }
 
+fn split_args_windows(s: &str) -> Vec<String> {
+    // Basic Windows command-line split: whitespace outside quotes splits;
+    // double quotes group (quotes themselves are dropped).
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote = false;
+    for c in s.chars() {
+        match c {
+            '"' => in_quote = !in_quote,
+            c if c.is_whitespace() && !in_quote => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Resolve a Windows .lnk shortcut. Normal shortcuts yield the target exe and
+/// arguments; UWP shortcuts have no filesystem target, so the Start Menu AUMID
+/// is matched by name and launched through `shell:AppsFolder`.
+fn parse_windows_lnk(path: &str) -> Result<Value, String> {
+    let escaped = path.replace('\'', "''");
+    let ps_template = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$lnk = '__LNK__'
+$wsh = New-Object -ComObject WScript.Shell
+$sc = $wsh.CreateShortcut($lnk)
+$target = [string]$sc.TargetPath
+$args = [string]$sc.Arguments
+$aumid = ''
+$name = [IO.Path]::GetFileNameWithoutExtension($lnk)
+if (-not $target) {
+  $app = Get-StartApps | Where-Object { $_.Name -eq $name } | Select-Object -First 1
+  if ($app) { $aumid = [string]$app.AppID }
+}
+[PSCustomObject]@{ name = $name; target = $target; args = $args; aumid = $aumid } | ConvertTo-Json -Compress
+"#;
+    let ps = ps_template.replace("__LNK__", &escaped);
+    let (ok, out) = run_cmd("powershell", &["-NoProfile", "-Command", &ps]);
+    if !ok {
+        return Err(format!("Failed to resolve shortcut: {path}"));
+    }
+    let trimmed = out.trim();
+    let v: Value = serde_json::from_str(trimmed)
+        .map_err(|e| format!("Could not parse shortcut metadata: {e}"))?;
+    let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("app").to_string();
+    let target = v.get("target").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let args = v.get("args").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let aumid = v.get("aumid").and_then(|x| x.as_str()).unwrap_or("").to_string();
+
+    let (command, exec_line) = if !aumid.is_empty() {
+        let cmd = vec!["explorer.exe".to_string(), format!("shell:AppsFolder\\{aumid}")];
+        let line = cmd.join(" ");
+        (cmd, line)
+    } else if !target.is_empty() {
+        let mut cmd = vec![target.clone()];
+        cmd.extend(split_args_windows(&args));
+        let line = if args.trim().is_empty() {
+            target
+        } else {
+            format!("{} {}", target, args.trim())
+        };
+        (cmd, line)
+    } else {
+        return Err(format!(
+            "Shortcut has no target and no matching Start Menu app: {path}"
+        ));
+    };
+
+    let suggested = name
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>();
+    Ok(json!({
+        "name": name,
+        "icon": Value::Null,
+        "type": "Application",
+        "noDisplay": false,
+        "hidden": false,
+        "exec": exec_line,
+        "command": command,
+        "path": path,
+        "suggestedId": suggested.trim_matches('-').to_string(),
+    }))
+}
+
 #[tauri::command]
 fn parse_desktop_exec(path: String) -> Result<Value, String> {
     let p = Path::new(&path);
     if is_windows() {
         // Best-effort: accept simple .cmd/.bat/.exe paths by treating as command
         let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        if ext == "lnk" {
+            return parse_windows_lnk(&path);
+        }
         if ext == "exe" || ext == "cmd" || ext == "bat" {
             let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or("app");
             let suggested = name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>();
@@ -1374,6 +1510,15 @@ foreach ($root in $paths) {
     } catch { }
   }
 }
+# UWP / Store apps: they have no .lnk target; they are activated by AUMID.
+Get-StartApps | ForEach-Object {
+  $appId = [string]$_.AppID
+  if ($appId -notmatch '!') { return }  # classic apps are covered by the .lnk scan
+  $key = "apps:$appId"
+  if ($seen.ContainsKey($key)) { return }
+  $seen[$key] = $true
+  $results += [PSCustomObject]@{ name = [string]$_.Name; target = ''; args = ''; path = "shell:AppsFolder\$appId"; aumid = $appId }
+}
 $results | ConvertTo-Json -Depth 4 -Compress
 "#;
     let (ok, out) = run_cmd("powershell", &["-NoProfile", "-Command", ps]);
@@ -1392,13 +1537,43 @@ $results | ConvertTo-Json -Depth 4 -Compress
     };
     let mut apps = Vec::new();
     let mut seen = HashSet::new();
+    let mut seen_names = HashSet::new();
     for item in arr {
         let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let target = item.get("target").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let args = item.get("args").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let path = item.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let aumid = item.get("aumid").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let name_key = name.to_lowercase();
+        if !aumid.is_empty() {
+            // UWP app: launch through the shell AppsFolder.
+            if !name_key.is_empty() && !seen_names.insert(name_key) {
+                continue;
+            }
+            let cmd = vec!["explorer.exe".to_string(), format!("shell:AppsFolder\\{aumid}")];
+            let suggested = name
+                .to_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect::<String>();
+            apps.push(json!({
+                "name": if name.is_empty() { Value::Null } else { Value::String(name.clone()) },
+                "icon": Value::Null,
+                "type": "Application",
+                "noDisplay": false,
+                "hidden": false,
+                "exec": cmd.join(" "),
+                "command": cmd,
+                "path": path,
+                "suggestedId": suggested.trim_matches('-').to_string(),
+            }));
+            continue;
+        }
         if target.is_empty() {
             continue;
+        }
+        if !name_key.is_empty() {
+            seen_names.insert(name_key);
         }
         let key = path.clone();
         if !seen.insert(key) {
